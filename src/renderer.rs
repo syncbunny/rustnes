@@ -1,15 +1,15 @@
 extern crate gl;
-extern crate sdl2;
+extern crate sdl3;
 
 use crate::io::*;
 use gl::types::GLuint;
-use sdl2::audio::*;
-use sdl2::event::Event;
-use sdl2::keyboard::Keycode;
-use sdl2::video::GLContext;
-use sdl2::video::GLProfile;
-use sdl2::video::Window;
-use sdl2::*;
+use sdl3::audio::*;
+use sdl3::event::Event;
+use sdl3::keyboard::Keycode;
+use sdl3::video::GLContext;
+use sdl3::video::GLProfile;
+use sdl3::video::Window;
+use sdl3::*;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::ffi::CStr;
@@ -27,6 +27,7 @@ use std::time::Duration;
 
 pub struct AudioRenderer {
     io: Arc<Mutex<IO>>,
+    buf: Vec<f32>,
 }
 
 pub struct Renderer {
@@ -39,19 +40,25 @@ pub struct Renderer {
     sdl_context: Sdl,
     shader_program: u32,
     window: Window,
-    audio_device: AudioDevice<AudioRenderer>,
+    audio_stream: AudioStreamWithCallback<AudioRenderer>,
     gl_context: GLContext,
 
     window_width: u32,
     window_height: u32,
 }
 
-impl AudioCallback for AudioRenderer {
-    type Channel = f32;
-
-    fn callback(&mut self, out: &mut [f32]) {
-        let mut io = self.io.lock().unwrap();
-        io.read_audio(out);
+impl AudioCallback<f32> for AudioRenderer {
+    fn callback(&mut self, stream: &mut AudioStream, requested: i32) {
+        let len = requested.max(0) as usize;
+        if self.buf.len() < len {
+            self.buf.resize(len, 0.0);
+        }
+        let out = &mut self.buf[..len];
+        {
+            let mut io = self.io.lock().unwrap();
+            io.read_audio(out);
+        }
+        let _ = stream.put_data_f32(out);
     }
 }
 
@@ -103,12 +110,12 @@ impl PartialEq for GLVersion {
 
 impl Renderer {
     pub fn new(io: Arc<Mutex<IO>>, vbr: Arc<(Mutex<VBR>, Condvar)>) -> Renderer {
-        let sdl_context = sdl2::init().unwrap();
+        let sdl_context = sdl3::init().unwrap();
         let video_subsystem = sdl_context.video().unwrap();
         let audio_subsystem = sdl_context.audio().unwrap();
-        let controller_subsystem = sdl_context.game_controller().unwrap();
+        let controller_subsystem = sdl_context.gamepad().unwrap();
 
-        let nr_controller = controller_subsystem.num_joysticks().unwrap();
+        let nr_controller = controller_subsystem.gamepads().unwrap().len();
         //println!("Number of controllers: {}", nr_controller);
 
         let gl_attr = video_subsystem.gl_attr();
@@ -123,21 +130,26 @@ impl Renderer {
             .unwrap();
 
         let ctx = window.gl_create_context().unwrap();
-        gl::load_with(|name| video_subsystem.gl_get_proc_address(name) as *const _);
+        gl::load_with(|name| video_subsystem
+                .gl_get_proc_address(name)
+                .map_or(ptr::null(), |f| f as *const _));
 
         debug_assert_eq!(gl_attr.context_profile(), GLProfile::Core);
         debug_assert_eq!(gl_attr.context_version(), (2, 1));
 
-        let d_spec = AudioSpecDesired {
+        let spec = AudioSpec {
             freq: Some(44100),
             channels: Some(1),
-            //samples: Some(735) // 44100/60
-            samples: Some(1024),
+            format: Some(AudioFormat::f32_sys()),
         };
-        let audio_device = audio_subsystem
-            .open_playback(None, &d_spec, |spec| AudioRenderer {
-                io: Arc::clone(&io),
-            })
+        let audio_stream = audio_subsystem
+            .open_playback_stream(
+                &spec,
+                AudioRenderer {
+                    io: Arc::clone(&io),
+                    buf: Vec::new(),
+                },
+            )
             .unwrap();
 
         let mut ret = Renderer {
@@ -151,7 +163,7 @@ impl Renderer {
             sdl_context: sdl_context,
             gl_context: ctx,
             window: window,
-            audio_device: audio_device,
+            audio_stream: audio_stream,
 
             window_width: 0,
             window_height: 0,
@@ -163,7 +175,7 @@ impl Renderer {
     }
 
     pub fn event_loop(&mut self) {
-        self.audio_device.resume();
+        self.audio_stream.resume().unwrap();
         let mut event_pump = self.sdl_context.event_pump().unwrap();
         let mut first_time: bool = true;
         'running: loop {
@@ -575,7 +587,7 @@ impl Renderer {
         unsafe {
             let mut link_status: i32 = 0;
             gl::GetProgramiv(prog, gl::LINK_STATUS, &mut link_status);
-            if link_status == gl::FALSE.into() {
+            if link_status == gl::FALSE as i32 {
                 println!("GL: Program not linked");
             }
             gl::GetProgramiv(prog, gl::INFO_LOG_LENGTH, &mut buf_size);
